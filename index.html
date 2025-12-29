@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Universal Contract Event Viewer</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 24px; line-height: 1.35; }
+    h1 { margin: 0 0 12px; }
+    .hint { color: #444; margin-top: 4px; }
+    .grid { display: grid; grid-template-columns: 190px 1fr; gap: 10px; margin-bottom: 12px; align-items: start; }
+    textarea, input, select, button { width: 100%; padding: 10px; font-size: 14px; box-sizing: border-box; }
+    textarea { min-height: 180px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    button { cursor: pointer; }
+    .rowBtns { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 18px; }
+    .rowBtns button { width: auto; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 12px; margin: 12px 0; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #eee; margin-left: 8px; font-size: 12px; }
+    .warn { color: #a40000; font-weight: 700; margin: 8px 0 0; }
+    .ok { color: #0b6b0b; font-weight: 700; margin: 8px 0 0; }
+    .log { white-space: pre-wrap; background: #0b1020; color: #d6e1ff; padding: 12px; border-radius: 12px; min-height: 200px; }
+    .small { font-size: 12px; color: #555; }
+    .filters { display: grid; grid-template-columns: 1fr; gap: 10px; }
+    .filterItem { border: 1px dashed #ccc; border-radius: 12px; padding: 10px; }
+    .filterHead { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .toggleLine { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+    .toggleLine input[type="checkbox"] { width: auto; }
+  </style>
+</head>
+<body>
+  <h1>Universal Smart Contract Event Viewer <span class="pill" id="netPill">Not connected</span></h1>
+  <p class="hint">
+    Paste <b>address</b> + <b>ABI</b> → select an <b>event</b> → optionally set <b>indexed filters</b> → load past events or subscribe live.
+  </p>
+
+  <div class="card">
+    <div class="grid">
+      <div>Contract Address</div>
+      <input id="contractAddress" placeholder="0x..." />
+
+      <div>ABI (JSON)</div>
+      <textarea id="abiInput" placeholder='Paste full ABI JSON array here...'></textarea>
+
+      <div>Provider (optional)</div>
+      <div>
+        <input id="rpcUrl" placeholder="Optional HTTPS RPC URL (e.g. https://...)" />
+        <div class="small">If empty, it uses MetaMask for provider.</div>
+      </div>
+
+      <div>WebSocket (optional)</div>
+      <div>
+        <input id="wsUrl" placeholder="Optional WSS URL for reliable live events (wss://...)" />
+        <div class="small">Live subscriptions are most reliable with WSS.</div>
+      </div>
+    </div>
+
+    <div class="rowBtns">
+      <button id="connectBtn">Connect MetaMask (optional)</button>
+      <button id="loadBtn">Load ABI + Events</button>
+      <button id="clearLogBtn">Clear Log</button>
+    </div>
+
+    <div id="statusLine" class="small"></div>
+    <div id="warnLine" class="warn"></div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div>Choose Event</div>
+      <select id="eventSelect" disabled>
+        <option value="">Load ABI first</option>
+      </select>
+
+      <div>Past fromBlock</div>
+      <input id="fromBlock" value="0" />
+
+      <div>Past toBlock</div>
+      <input id="toBlock" placeholder='Leave empty for "latest"' />
+
+      <div>Mode</div>
+      <div class="toggleLine">
+        <label><input type="checkbox" id="prettyMode" checked /> Pretty output</label>
+        <label><input type="checkbox" id="includeRaw" /> Include raw event</label>
+      </div>
+    </div>
+
+    <div class="rowBtns">
+      <button id="pastBtn" disabled>Fetch Past Events</button>
+      <button id="subBtn" disabled>Subscribe Live</button>
+      <button id="unsubBtn" disabled>Stop Live</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Filters (indexed params only)</h3>
+    <div class="small">
+      Only <b>indexed</b> event parameters can be filtered. If an input is not indexed, it won’t appear here.
+      Leave filters disabled to match all.
+    </div>
+    <div id="filtersWrap" class="filters" style="margin-top:10px;"></div>
+  </div>
+
+  <h3>Events Log</h3>
+  <div id="log" class="log"></div>
+
+  <!-- Ethers v5 (UMD) -->
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    const logEl = $("log");
+    const warnEl = $("warnLine");
+    const statusEl = $("statusLine");
+    const netPill = $("netPill");
+
+    let provider = null;        // for past queries
+    let liveProvider = null;    // for live subs (prefer WSS)
+    let contract = null;
+    let liveContract = null;
+    let abi = null;
+    let selectedEvent = null;
+    let liveHandler = null;
+
+    function setWarn(msg) { warnEl.textContent = msg || ""; }
+    function setStatus(msg) { statusEl.textContent = msg || ""; }
+
+    function appendLog(obj) {
+      const ts = new Date().toISOString();
+      const text = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+      logEl.textContent = `[${ts}]\n${text}\n\n` + logEl.textContent;
+    }
+
+    function safeJsonParse(str) {
+      try { return { ok: true, val: JSON.parse(str) }; }
+      catch (e) { return { ok: false, err: e.message }; }
+    }
+
+    function isAddress(val) {
+      try { return ethers.utils.isAddress(val); } catch { return false; }
+    }
+
+    function normalizeMaybe(val, type) {
+      // Return a value suitable for ethers filter argument:
+      // - address: checksummed
+      // - uint/int: BigNumber (from string)
+      // - bytes32/bytes: as-is (must be 0x...)
+      // - string/bool: as-is
+      if (val === null || val === undefined) return null;
+      const v = String(val).trim();
+      if (!v) return null;
+
+      if (type === "address") {
+        if (!isAddress(v)) throw new Error(`Invalid address: ${v}`);
+        return ethers.utils.getAddress(v);
+      }
+
+      if (type.startsWith("uint") || type.startsWith("int")) {
+        // allow decimal strings
+        if (!/^-?\d+$/.test(v)) throw new Error(`Invalid number for ${type}: ${v}`);
+        return ethers.BigNumber.from(v);
+      }
+
+      if (type === "bool") {
+        if (v === "true") return true;
+        if (v === "false") return false;
+        throw new Error(`Invalid bool (use true/false): ${v}`);
+      }
+
+      if (type.startsWith("bytes")) {
+        if (!v.startsWith("0x")) throw new Error(`Invalid ${type} (must start with 0x): ${v}`);
+        return v;
+      }
+
+      // string, etc.
+      return v;
+    }
+
+    function getProviders() {
+      const rpcUrl = $("rpcUrl").value.trim();
+      const wsUrl = $("wsUrl").value.trim();
+
+      // past provider
+      if (rpcUrl) {
+        provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+      } else if (window.ethereum) {
+        provider = new ethers.providers.Web3Provider(window.ethereum);
+      } else {
+        provider = null;
+      }
+
+      // live provider (prefer WS if given)
+      if (wsUrl) {
+        liveProvider = new ethers.providers.WebSocketProvider(wsUrl);
+      } else {
+        liveProvider = provider;
+      }
+    }
+
+    async function connectMetaMask() {
+      setWarn("");
+      if (!window.ethereum) {
+        setWarn("MetaMask not detected. Install MetaMask or use an RPC URL.");
+        return;
+      }
+      await window.ethereum.request({ method: "eth_requestAccounts" });
+
+      // Update network label
+      getProviders();
+      if (!provider) return;
+
+      const net = await provider.getNetwork();
+      netPill.textContent = `${net.name} (chainId ${net.chainId})`;
+      appendLog(`MetaMask connected. Network: ${net.name} (chainId ${net.chainId})`);
+    }
+
+    function extractEventsFromAbi(abiArr) {
+      return abiArr.filter(x => x && x.type === "event" && x.name);
+    }
+
+    function buildEventSelect(events) {
+      const sel = $("eventSelect");
+      sel.innerHTML = "";
+
+      if (!events.length) {
+        sel.disabled = true;
+        sel.appendChild(new Option("No events found in ABI", ""));
+        return;
+      }
+
+      sel.disabled = false;
+      sel.appendChild(new Option("Select an event...", ""));
+
+      for (const ev of events) {
+        // show signature-like label
+        const inputs = (ev.inputs || []).map(i => `${i.indexed ? "indexed " : ""}${i.type} ${i.name || ""}`.trim()).join(", ");
+        const label = `${ev.name}(${inputs})`;
+        sel.appendChild(new Option(label, ev.name));
+      }
+    }
+
+    function getEventAbiByName(name) {
+      const events = extractEventsFromAbi(abi);
+      return events.find(e => e.name === name) || null;
+    }
+
+    function clearFiltersUI() {
+      $("filtersWrap").innerHTML = "";
+    }
+
+    function renderFiltersForEvent(eventAbi) {
+      clearFiltersUI();
+
+      if (!eventAbi) return;
+
+      const indexedInputs = (eventAbi.inputs || []).filter(i => i.indexed);
+      const wrap = $("filtersWrap");
+
+      if (!indexedInputs.length) {
+        const div = document.createElement("div");
+        div.className = "filterItem";
+        div.innerHTML = `
+          <div class="filterHead">
+            <div><b>No indexed parameters</b></div>
+          </div>
+          <div class="small">This event cannot be filtered by parameters (none are indexed).</div>
+        `;
+        wrap.appendChild(div);
+        return;
+      }
+
+      indexedInputs.forEach((inp, idx) => {
+        const key = `${eventAbi.name}::${inp.name || ("arg" + idx)}::${idx}`;
+        const div = document.createElement("div");
+        div.className = "filterItem";
+
+        div.innerHTML = `
+          <div class="filterHead">
+            <div>
+              <b class="mono">${inp.name || "(no name)"}</b>
+              <span class="pill mono">${inp.type}</span>
+              <span class="pill">indexed</span>
+            </div>
+            <label class="toggleLine small">
+              <input type="checkbox" data-filter-enable="1" data-key="${key}" />
+              Enable
+            </label>
+          </div>
+          <div style="margin-top:8px;">
+            <input class="mono" data-filter-value="1" data-key="${key}"
+                   placeholder="Exact match value (e.g. address / number / bytes). Leave disabled to ignore." />
+          </div>
+          <div class="small" style="margin-top:6px;">
+            Tip: address must be 0x...; numbers are decimal; bytes must be 0x...
+          </div>
+        `;
+        wrap.appendChild(div);
+      });
+    }
+
+    function readFilterInputs(eventAbi) {
+      // Returns an array of args aligned to ALL event inputs length:
+      // For indexed inputs: set to value if enabled, else null
+      // For non-indexed: always null
+      const args = [];
+      const inputs = eventAbi.inputs || [];
+
+      for (let i = 0; i < inputs.length; i++) {
+        const inp = inputs[i];
+        if (!inp.indexed) {
+          args.push(null);
+          continue;
+        }
+
+        // Find matching UI element by name/type position — we used a composite key
+        // We'll match by scanning filter items and picking the first that matches inp.name/type in order.
+        // More robust: build a map based on DOM order of indexed inputs.
+      }
+
+      // Build ordered list from DOM instead (in same order we rendered: indexedInputs order)
+      const indexedInputs = inputs.filter(x => x.indexed);
+      const enabledChecks = Array.from(document.querySelectorAll('[data-filter-enable="1"]'));
+      const valueInputs = Array.from(document.querySelectorAll('[data-filter-value="1"]'));
+
+      // Map key -> {enabled, value}
+      const map = new Map();
+      enabledChecks.forEach(ch => map.set(ch.dataset.key, { enabled: ch.checked, value: "" }));
+      valueInputs.forEach(inp => {
+        const rec = map.get(inp.dataset.key) || { enabled: false, value: "" };
+        rec.value = inp.value;
+        map.set(inp.dataset.key, rec);
+      });
+
+      // Now we need to place these indexed values back into the full inputs array positions
+      // We'll create a queue in the same rendered order and consume them.
+      const indexedValuesInOrder = [];
+      // We rendered in indexedInputs order and used keys tied to that order
+      // So just iterate DOM filter value inputs in document order.
+      for (const inpEl of valueInputs) {
+        const rec = map.get(inpEl.dataset.key);
+        indexedValuesInOrder.push({ enabled: rec.enabled, value: rec.value });
+      }
+
+      let idxCursor = 0;
+      const finalArgs = [];
+      for (const inp of inputs) {
+        if (!inp.indexed) {
+          finalArgs.push(null);
+        } else {
+          const pick = indexedValuesInOrder[idxCursor++] || { enabled: false, value: "" };
+          if (!pick.enabled) {
+            finalArgs.push(null);
+          } else {
+            finalArgs.push(normalizeMaybe(pick.value, inp.type));
+          }
+        }
+      }
+
+      return finalArgs;
+    }
+
+    async function loadAbiAndEvents() {
+      setWarn("");
+      setStatus("");
+
+      getProviders();
+
+      if (!provider) {
+        setWarn("No provider available. Add an HTTPS RPC URL, or install MetaMask.");
+        return;
+      }
+
+      // Parse ABI
+      const rawAbi = $("abiInput").value.trim();
+      const parsed = safeJsonParse(rawAbi);
+      if (!parsed.ok || !Array.isArray(parsed.val)) {
+        setWarn("ABI must be a valid JSON array. Paste the full ABI (starts with [ ... ]).");
+        return;
+      }
+      abi = parsed.val;
+
+      // Build contract objects
+      const address = $("contractAddress").value.trim();
+      if (!isAddress(address)) {
+        setWarn("Invalid contract address. It must be a 0x... address.");
+        return;
+      }
+
+      contract = new ethers.Contract(address, abi, provider);
+      liveContract = new ethers.Contract(address, abi, liveProvider);
+
+      // Update network badge if possible
+      try {
+        const net = await provider.getNetwork();
+        netPill.textContent = `${net.name} (chainId ${net.chainId})`;
+      } catch {
+        netPill.textContent = `Connected`;
+      }
+
+      const events = extractEventsFromAbi(abi);
+      buildEventSelect(events);
+
+      $("pastBtn").disabled = false;
+      $("subBtn").disabled = false;
+
+      appendLog(`Loaded ABI. Found ${events.length} event(s).`);
+      setStatus("Select an event to generate filters.");
+    }
+
+    function formatEthersEvent(ev) {
+      const pretty = $("prettyMode").checked;
+      const includeRaw = $("includeRaw").checked;
+
+      const obj = {
+        blockNumber: ev.blockNumber,
+        txHash: ev.transactionHash,
+        event: ev.event,
+      };
+
+      if (ev.args) {
+        // remove numeric indexes
+        const argsObj = {};
+        for (const [k, v] of Object.entries(ev.args)) {
+          if (!/^\d+$/.test(k)) {
+            argsObj[k] = ethers.BigNumber.isBigNumber(v) ? v.toString() : v;
+          }
+        }
+        obj.args = argsObj;
+      }
+
+      if (includeRaw) obj.raw = ev;
+
+      return pretty ? obj : ev;
+    }
+
+    async function fetchPastEvents() {
+      setWarn("");
+      if (!contract || !abi) return setWarn("Load ABI first.");
+
+      const eventName = $("eventSelect").value;
+      if (!eventName) return setWarn("Pick an event first.");
+
+      const eventAbi = getEventAbiByName(eventName);
+      if (!eventAbi) return setWarn("Event not found in ABI (weird).");
+
+      const fromBlockStr = $("fromBlock").value.trim();
+      const toBlockStr = $("toBlock").value.trim();
+
+      const fromBlock = fromBlockStr ? parseInt(fromBlockStr, 10) : 0;
+      if (Number.isNaN(fromBlock) || fromBlock < 0) return setWarn("fromBlock must be a non-negative number.");
+
+      let toBlock;
+      if (!toBlockStr) {
+        toBlock = await provider.getBlockNumber();
+      } else {
+        toBlock = parseInt(toBlockStr, 10);
+        if (Number.isNaN(toBlock) || toBlock < fromBlock) return setWarn("toBlock must be >= fromBlock (or empty for latest).");
+      }
+
+      let filter;
+      try {
+        const args = readFilterInputs(eventAbi);
+        // Build filter: contract.filters[eventName](...args)
+        if (!contract.filters[eventName]) {
+          return setWarn(`No filter builder for "${eventName}". Check ABI.`);
+        }
+        filter = contract.filters[eventName](...args);
+      } catch (e) {
+        setWarn(e.message);
+        return;
+      }
+
+      appendLog(`Querying past events: ${eventName} from ${fromBlock} to ${toBlock} ...`);
+
+      try {
+        const logs = await contract.queryFilter(filter, fromBlock, toBlock);
+        appendLog({ found: logs.length });
+
+        logs.slice().reverse().forEach(ev => appendLog(formatEthersEvent(ev)));
+      } catch (e) {
+        setWarn("Failed to query past events. Check network/provider, address, ABI, blocks, and filters.");
+        appendLog({ error: e.message });
+      }
+    }
+
+    function stopLive() {
+      if (liveContract && liveHandler && selectedEvent) {
+        try { liveContract.off(selectedEvent, liveHandler); } catch {}
+      }
+      liveHandler = null;
+      $("unsubBtn").disabled = true;
+      appendLog("Stopped live subscription.");
+    }
+
+    async function subscribeLive() {
+      setWarn("");
+      if (!liveContract || !abi) return setWarn("Load ABI first.");
+
+      const eventName = $("eventSelect").value;
+      if (!eventName) return setWarn("Pick an event first.");
+
+      // stop existing listener if any
+      stopLive();
+
+      const eventAbi = getEventAbiByName(eventName);
+      if (!eventAbi) return setWarn("Event not found in ABI.");
+
+      let filter;
+      try {
+        const args = readFilterInputs(eventAbi);
+        if (!liveContract.filters[eventName]) {
+          return setWarn(`No filter builder for "${eventName}". Check ABI.`);
+        }
+        filter = liveContract.filters[eventName](...args);
+      } catch (e) {
+        setWarn(e.message);
+        return;
+      }
+
+      selectedEvent = eventName;
+
+      liveHandler = (...listenerArgs) => {
+        const ev = listenerArgs[listenerArgs.length - 1]; // ethers event object
+        appendLog({ live: true, ...formatEthersEvent(ev) });
+      };
+
+      try {
+        // Important: when you pass a filter object, use .on(filter, handler)
+        liveContract.on(filter, liveHandler);
+        $("unsubBtn").disabled = false;
+
+        const wsUrl = $("wsUrl").value.trim();
+        if (!wsUrl) {
+          appendLog("Subscribed live (using same provider). If this misses events, use a WSS URL for reliability.");
+        } else {
+          appendLog("Subscribed live (WSS provider).");
+        }
+      } catch (e) {
+        setWarn("Failed to subscribe live. Try a WSS URL for live events.");
+        appendLog({ error: e.message });
+      }
+    }
+
+    function onEventChanged() {
+      const name = $("eventSelect").value;
+      if (!name) {
+        clearFiltersUI();
+        return;
+      }
+      const evAbi = getEventAbiByName(name);
+      renderFiltersForEvent(evAbi);
+      appendLog(`Selected event: ${name}`);
+    }
+
+    $("connectBtn").addEventListener("click", connectMetaMask);
+    $("loadBtn").addEventListener("click", loadAbiAndEvents);
+    $("clearLogBtn").addEventListener("click", () => { logEl.textContent = ""; setWarn(""); setStatus(""); });
+
+    $("eventSelect").addEventListener("change", onEventChanged);
+    $("pastBtn").addEventListener("click", fetchPastEvents);
+    $("subBtn").addEventListener("click", subscribeLive);
+    $("unsubBtn").addEventListener("click", stopLive);
+
+    // MetaMask chain/account changes
+    if (window.ethereum) {
+      window.ethereum.on("chainChanged", () => location.reload());
+      window.ethereum.on("accountsChanged", () => location.reload());
+    }
+  </script>
+</body>
+</html>
